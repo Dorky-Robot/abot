@@ -63,12 +63,11 @@ stays. Run from a plain terminal, nothing closes.
 | `dead-end --tried --failed --instead` | lesson commit (`Dead end: <p>/<t>. …`, `Code:` the branch's own commits, `Outcome: dead-end`), `merge -s ours --no-ff`, a Traps line on main, push, clean up; code branch pushed and kept | any part missing |
 | `park "<why>"` | `Outcome: parked` commit (with `Code:` the kept branch), push the branch, a Parked line on main with the Waits on Felix lines the branch added (one commit), remove the worktree, keep the branch; a later land keeps each of those lines on main once | |
 | `dig <sha>` | the commit, its `Refs:` into code repos, its `Code:` range as commits with diwa's insights on each, `diwa show` | |
-| `decide "<text>" --why … --about p1,p2` | appends to `~/Projects/ceo/felix-decisions.json` | the machine that doesn't hold it |
+| `decide "<text>" --why … --about p1,p2 [--subject s --rule r]` | a said entry in the rules graph under the next `d-<n>`, landed on origin's main from any box and any directory (inside a task too); the commit carries `Decision:`, `Decided-by:` and `About:` (what orient reads), and the entry's `where:` names the projects. If someone else lands first, it reads main again and retries, taking a new id if theirs was a decision | origin unreachable; no `--why` or `--about` |
 | `map [--json]` | every project: live, next, waits on Felix, in flight, dead ends, last change, uses/serves | |
 | `check [--json]` | state-file shape and length, tickets written out (the same rules as `ticket add`), map.md current, stale branches (>7 days), branches with no project, secrets | exits 1 on any problem |
 | `tree <p> [--json]` | `git log --graph` of main and `<p>/*` with outcomes | |
 | `sessions [--json]` | one row per `Session:` trailer on origin (main and task branches): session, parent (from its Start commit's `Parent:`), outcome, branch, sha, date; land, dead-end and park carry the Start commit's `Session:` onto the commit that ends the task, so the session sweeper knows whose work is finished | |
-| `mirror` | decisions JSON → `decisions/<id>.md`, one commit each, idempotent, push | the main checkout off main |
 | `ticket add <p> "<title>" --why … --done-when … --step …` | hands the draft to the ticket writer (below); files it as one commit on origin's main, or prints the writer's questions and exits 2 | a project with no state file; a taken id; a ticket that fails the rules |
 | `ticket answer <session> "…"` | resumes the writer's session with the answers; files or asks again | no such conversation in this clone |
 | `ticket step <p>/<id> "…"` · `<p>/<id>.<n> "…"` · `<p>/<id>.<n> --done` | add a step, reword one (its number stays), mark one done | a step that reads like a label |
@@ -157,7 +156,6 @@ checks again. The design: `docs/rules-graph.md` in the log.
 |---|---|---|
 | the log | `~/Projects/ecosystem-log` | `ABOT_LOG` |
 | code repos | main checkouts in `~/Projects/*/` and `~/Projects/*/*/` | `ABOT_PROJECTS`; `--repo <path>` |
-| decisions | `~/Projects/ceo/felix-decisions.json` | `ABOT_DECISIONS` |
 | diwa | `diwa` on PATH | `ABOT_DIWA` (empty skips it) |
 | the ticket writer | `claude` on PATH, model `sonnet` | `ABOT_CLAUDE`, `ABOT_TICKET_MODEL` |
 | the rules model | `claude` on PATH, model `sonnet` | `ABOT_CLAUDE`, `ABOT_RULES_MODEL` |

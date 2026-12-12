@@ -88,7 +88,6 @@ impl World {
             .current_dir(cwd)
             .env("ABOT_LOG", &self.log)
             .env("ABOT_PROJECTS", self.root.join("Projects"))
-            .env("ABOT_DECISIONS", self.root.join("decisions.json"))
             .env("ABOT_DIWA", "")
             .env("NO_COLOR", "1")
             .env("ABOT_CLAUDE", self.root.join("fake-claude"))
@@ -450,45 +449,64 @@ fn orient_prints_sections_and_nothing() {
 }
 
 #[test]
-fn decide_appends_and_mirror_lands_once() {
+fn decide_lands_an_entry_on_main_from_anywhere() {
     let w = World::new();
-    let file = w.root.join("decisions.json");
-    assert!(fails(&w.abot(&["decide", "x", "--why", "y", "--about", "org"])).contains("on this machine"));
-    std::fs::write(&file, "{\n \"v\": 1,\n \"decisions\": [\n  {\n   \"id\": \"d-9\",\n   \"at\": \"2026-10-01\",\n   \"by\": \"Felix\",\n   \"text\": \"Old one.\",\n   \"why\": \"w\",\n   \"about\": [\n    \"org\"\n   ]\n  }\n ]\n}").unwrap();
-    let out = ok(&w.abot(&["decide", "Felix: \"use abot\". Then more.", "--why", "it is lighter", "--about", "org, demo"]));
-    assert!(out.contains("recorded d-10"), "{out}");
-    let raw = std::fs::read_to_string(&file).unwrap();
-    assert!(raw.contains("  {\n   \"id\": \"d-10\",\n   \"at\": \""), "{raw}");
-    assert!(raw.contains("\"about\": [\n    \"org\",\n    \"demo\"\n   ]"), "{raw}");
-    assert!(!raw.ends_with('\n'));
+    fake_model(&w, serde_json::json!({ "status": "current", "rule": "r" }));
+    let d = |cwd: &Path, text: &str| ok(&w.abot_in(cwd, &["decide", text, "--why", "it is lighter", "--about", "org, demo", "--subject", "demo.tools", "--rule", "Use the lighter tool."]));
+    let out = d(&w.log, "Felix: \"use abot\". Then more.");
+    assert!(out.contains("decided d-1"), "{out}");
+    let msg = w.git(&w.log_origin, &["log", "-1", "--format=%B", "main"]);
+    assert!(msg.starts_with("d-1: Felix: \"use abot\"\n"), "{msg}");
+    assert!(msg.contains("Decision: d-1\nDecided-by: Felix\nAbout: org, demo"), "{msg}");
+    let files = w.git(&w.log_origin, &["show", "--name-only", "--format=", "main"]);
+    let path = files.lines().find(|l| l.ends_with("/d-1.md")).unwrap_or_else(|| panic!("{files}")).to_string();
+    let entry = w.git(&w.log_origin, &["show", &format!("main:{path}")]);
+    assert!(entry.contains("where: abot decide (about org, demo)") && entry.contains("why: it is lighter"), "{entry}");
+    assert!(!w.root.join("decisions.json").exists(), "no JSON is written");
 
-    let out = ok(&w.abot(&["mirror"]));
-    assert!(out.contains("mirrored 2 decision(s) of 2") && out.contains("pushed"), "{out}");
-    let s = w.git(&w.log_origin, &["log", "--format=%s", "-2", "main"]);
-    assert_eq!(s, "d-10: Felix: \"use abot\"\nd-9: Old one");
-    let first = w.git(&w.log_origin, &["log", "-1", "--format=%ad", "--date=short", "main^"]);
-    assert_eq!(first, "2026-10-01", "first mirror is dated when it was decided");
-    assert!(ok(&w.abot(&["mirror"])).contains("mirrored 0 decision(s) of 2"));
-    // Revising the JSON lands a revised commit.
-    std::fs::write(&file, raw.replace("Old one.", "Old one, revised.")).unwrap();
-    assert!(ok(&w.abot(&["mirror"])).contains("mirrored 1 decision(s)"));
-    assert!(w.git(&w.log, &["log", "-1", "--format=%s"]).starts_with("d-9 revised: Old one, revised"));
-    // A string `supersedes` mangled one character at a time by the old
-    // Python mirror is stale: one revised commit, then nothing.
-    let d9 = w.log.join("decisions/d-9.md");
-    let with_sup = std::fs::read_to_string(&file).unwrap().replace("\"why\": \"w\",", "\"why\": \"w\",\n   \"supersedes\": \"d-2\",");
-    std::fs::write(&file, &with_sup).unwrap();
-    assert!(ok(&w.abot(&["mirror"])).contains("mirrored 1 decision(s)"));
-    let good = std::fs::read_to_string(&d9).unwrap();
-    assert!(good.contains("supersedes: d-2\n"), "{good}");
-    std::fs::write(&d9, good.replace("supersedes: d-2", "supersedes: d, -, 2")).unwrap();
-    w.git(&w.log, &["commit", "-q", "-am", "mangle as the old mirror did"]);
-    assert!(ok(&w.abot(&["mirror"])).contains("mirrored 1 decision(s)"));
-    assert!(std::fs::read_to_string(&d9).unwrap().contains("supersedes: d-2\n"));
-    assert!(ok(&w.abot(&["mirror"])).contains("mirrored 0 decision(s)"));
-    // The orient of org sees decisions about it.
+    // From inside a task it still lands on main, not on the task's branch.
+    ok(&w.abot(&["start", "demo/busy", "some other work"]));
+    let wt = w.wt("busy");
+    let out = d(&wt, "A second call.");
+    assert!(out.contains("decided d-2"), "{out}");
+    assert!(w.git(&w.log_origin, &["log", "-1", "--format=%s", "main"]).starts_with("d-2: A second call"));
+    assert!(w.git(&wt, &["status", "--porcelain"]).is_empty(), "the task's worktree is untouched");
+    assert!(!w.git(&wt, &["log", "--format=%s"]).contains("d-2"), "the task's branch is untouched");
     let o = ok(&w.abot(&["orient", "org"]));
-    assert!(o.contains("d-10: Felix"), "{o}");
+    assert!(o.contains("d-2: A second call") && o.contains("d-1: Felix"), "{o}");
+    assert_eq!(calls(&w), 0);
+}
+
+#[test]
+fn decide_reaches_main_when_someone_lands_while_it_runs() {
+    let w = World::new();
+    fake_model(&w, serde_json::json!({ "status": "current", "rule": "r" }));
+    let args = |text: &'static str| vec!["decide", text, "--why", "w", "--about", "demo", "--subject", "demo.calls", "--rule", "A rule."];
+    // Someone else's decision d-1, held aside on origin to land mid-push.
+    ok(&w.abot(&args("Theirs.")));
+    w.git(&w.log_origin, &["branch", "pending", "main"]);
+    w.git(&w.log_origin, &["update-ref", "refs/heads/main", "main~1"]);
+    // The first push this hook sees finds main moved under it, to theirs.
+    let mark = w.root.join("hooked");
+    let hook = w.log_origin.join("hooks/pre-receive");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nif [ ! -e '{m}' ]; then\n  touch '{m}'\n  env -u GIT_QUARANTINE_PATH -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES git update-ref refs/heads/main refs/heads/pending\nfi\nexit 0\n",
+            m = mark.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = ok(&w.abot(&args("Ours.")));
+    assert!(mark.exists(), "the push was raced");
+    assert!(out.contains("decided d-2"), "ours takes the next id: {out}");
+    let s = w.git(&w.log_origin, &["log", "--format=%s", "-2", "main"]);
+    assert!(s.starts_with("d-2: Ours") && s.contains("\nd-1: Theirs"), "{s}");
+    let tree = w.git(&w.log_origin, &["ls-tree", "-r", "--name-only", "main", "graph/entries"]);
+    assert_eq!(tree.lines().filter(|l| l.ends_with("/d-1.md") || l.ends_with("/d-2.md")).count(), 2, "{tree}");
 }
 
 #[test]

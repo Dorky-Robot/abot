@@ -1,4 +1,4 @@
-//! Where things are: the log, the projects root, the decisions file, diwa.
+//! Where things are: the log, the projects root, diwa.
 //! Every path has an environment override, which is also how the tests
 //! build a scratch world.
 
@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 pub struct Ctx {
     pub log: PathBuf,
     pub projects: PathBuf,
-    pub decisions: PathBuf,
     pub diwa: Option<String>,
     pub tty: bool,
     /// The ref reads come from: `origin/main` once fetched, else `main`.
@@ -49,7 +48,6 @@ impl Ctx {
         Ctx {
             log: canon(&env_path("ABOT_LOG", "~/Projects/ecosystem-log")),
             projects: canon(&env_path("ABOT_PROJECTS", "~/Projects")),
-            decisions: env_path("ABOT_DECISIONS", "~/Projects/ceo/felix-decisions.json"),
             diwa,
             tty: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
             base: RefCell::new("main".to_string()),

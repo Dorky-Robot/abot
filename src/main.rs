@@ -37,8 +37,7 @@ guard rails are checks and refusals, never hooks.
 Lifecycle:  orient -> start -> (work, commit) -> land | dead-end | park
 
 Environment: ABOT_LOG (the log), ABOT_PROJECTS (where code repos live,
-default ~/Projects), ABOT_DECISIONS (felix-decisions.json), ABOT_DIWA
-(diwa binary; empty to skip diwa).";
+default ~/Projects), ABOT_DIWA (diwa binary; empty to skip diwa).";
 
 #[derive(Parser)]
 #[command(name = "abot", version, about = ABOUT, long_about = LONG_ABOUT)]
@@ -154,7 +153,7 @@ what main reaches.")]
         /// A commit in the log, or in any code repo under ~/Projects
         sha: String,
     },
-    /// Record one of Felix's decisions: felix-decisions.json (the mirror lands it) and a said entry in the rules graph
+    /// Record one of Felix's decisions: a said entry in the rules graph under the next d-<n>, landed on origin's main
     Decide {
         /// The decision, in Felix's words where possible
         text: String,
@@ -193,8 +192,6 @@ what main reaches.")]
         #[arg(long)]
         json: bool,
     },
-    /// Mirror felix-decisions.json into decisions/ on main, one commit per decision
-    Mirror,
     /// Which Claude Code session worked which task, and how the task ended
     #[command(long_about = "Read origin/main and every task branch on origin for `Session:` \
 trailers (abot start records the session; land, dead-end and park carry it onto the commit \
@@ -514,14 +511,13 @@ fn main() -> ExitCode {
         Cmd::Map { json } => cmd::map::map(&ctx, json).map(|_| true),
         Cmd::Check { json } => cmd::map::check(&ctx, json),
         Cmd::Tree { project, limit, json } => cmd::map::tree(&ctx, &project, limit, json).map(|_| true),
-        Cmd::Mirror => cmd::decisions::mirror(&ctx).map(|_| true),
         Cmd::Sessions { json } => cmd::sessions::run(&ctx, json).map(|_| true),
         Cmd::CloseAfterTurn { short, state } => {
             cmd::close::close_after_turn(&short, state);
             Ok(true)
         }
         Cmd::Entry { verb: EntryCmd::Add { said, seen, proof, about, rule, by, date, in_force, project, replaces, contradicts, corrects, settles, changes, why, where_, id, accept, no_build, no_commit, no_model, json, message } } => {
-            let a = cmd::rules::EntryArgs { said, seen, proof, about, rule, by, date, in_force, project, replaces, contradicts, corrects, settles, changes, why, where_, id, accept, no_build, no_commit, no_model, json, message };
+            let a = cmd::rules::EntryArgs { said, seen, proof, about, rule, by, date, in_force, project, replaces, contradicts, corrects, settles, changes, why, where_, id, accept, no_build, no_commit, no_model, json, message, trailer: None, on_main: false };
             match cmd::rules::entry_add(&ctx, a) {
                 Ok(false) => return ExitCode::from(cmd::rules::NOT_YET),
                 r => r,
