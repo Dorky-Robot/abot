@@ -38,6 +38,10 @@ pub struct EntryArgs {
     pub no_model: bool,
     pub json: bool,
     pub message: Option<String>,
+    /// Trailer lines for the commit (e.g. `Decision: d-12`), after the body.
+    pub trailer: Option<String>,
+    /// Land on origin's main even when run inside a task worktree.
+    pub on_main: bool,
 }
 
 /// The session working: its name, for `where:` and the clash's `asked`.
@@ -51,7 +55,11 @@ fn session_name() -> String {
 
 /// Where a verb reads the graph: the task worktree it stands in, else origin's main.
 fn read_source(ctx: &Ctx) -> Result<Source> {
-    if let Ok(h) = here(ctx) {
+    read_source_at(ctx, false)
+}
+
+fn read_source_at(ctx: &Ctx, on_main: bool) -> Result<Source> {
+    if let (false, Ok(h)) = (on_main, here(ctx)) {
         return Ok(Source::Dir(h.path));
     }
     if let Some(why) = ctx.read_from_origin()? {
@@ -100,7 +108,7 @@ pub fn entry_add(ctx: &Ctx, a: EntryArgs) -> Result<bool> {
     };
 
     // What the model proposes, when the session left something out.
-    let src = read_source(ctx)?;
+    let src = read_source_at(ctx, a.on_main)?;
     let g = graph::load(&src, None)?;
     let needs = e.about.is_empty() || (kind == Kind::Said && e.rule.is_none());
     let mut new_facts: Vec<(String, String, Vec<String>, String)> = vec![];
@@ -176,7 +184,12 @@ pub fn entry_add(ctx: &Ctx, a: EntryArgs) -> Result<bool> {
     let msg = a.message.clone().unwrap_or_else(|| commit_subject(&e));
 
     let write = |dir: &Path| -> Result<Option<rules::Built>> {
+        // main may have moved since the graph above was read: an id taken
+        // in between is refused here, never written over.
         let s = Source::Dir(dir.to_path_buf());
+        if dir.join(&e.path).exists() || graph::load(&s, None)?.entry(&e.id).is_some() {
+            bail!("an entry {} is already in the graph", e.id);
+        }
         s.write(&e.path, &text)?;
         for (id, asks, from, project) in &new_facts {
             define_fact(&s, id, asks, from, if project.is_empty() { &e.project } else { project })?;
@@ -189,10 +202,11 @@ pub fn entry_add(ctx: &Ctx, a: EntryArgs) -> Result<bool> {
         Ok(Some(rules::build(dir, m.as_mut().map(|m| m as &mut dyn graph::Model), &today, &where_)?))
     };
 
-    if let Ok(h) = here(ctx) {
+    let trailer = a.trailer.as_deref().unwrap_or("");
+    if let (false, Ok(h)) = (a.on_main, here(ctx)) {
         let built = write(&h.path)?;
         if !a.no_commit {
-            commit_all(&h.wt, &msg, &e, built.as_ref())?;
+            commit_all(&h.wt, &msg, &e, built.as_ref(), trailer)?;
         }
         report(&e, built.as_ref(), a.json, None);
         return Ok(true);
@@ -201,7 +215,7 @@ pub fn entry_add(ctx: &Ctx, a: EntryArgs) -> Result<bool> {
     // commit, made in a private worktree that is removed afterwards.
     let sha = on_main(ctx, |dir, wt| {
         let built = write(dir)?;
-        commit_all(wt, &msg, &e, built.as_ref())?;
+        commit_all(wt, &msg, &e, built.as_ref(), trailer)?;
         Ok(built)
     })?;
     report(&e, sha.1.as_ref(), a.json, Some(&sha.0));
@@ -217,7 +231,7 @@ fn commit_subject(e: &Entry) -> String {
     crate::out::clip(&s, 120)
 }
 
-fn commit_all(wt: &Git, msg: &str, e: &Entry, built: Option<&rules::Built>) -> Result<()> {
+fn commit_all(wt: &Git, msg: &str, e: &Entry, built: Option<&rules::Built>, trailer: &str) -> Result<()> {
     // Exactly what this entry wrote: the entry, fact definitions, and what
     // the build wrote or removed; nothing else in the worktree.
     let mut paths: Vec<String> = vec![e.path.clone(), "graph/facts".into()];
@@ -248,9 +262,10 @@ fn commit_all(wt: &Git, msg: &str, e: &Entry, built: Option<&rules::Built>) -> R
             b.rewrote.len()
         ));
     }
-    let trailer = std::env::var("ABOT_COMMIT_TRAILER").unwrap_or_default();
-    if !trailer.trim().is_empty() {
-        body.push_str(&format!("\n{}\n", trailer.trim()));
+    let env_trailer = std::env::var("ABOT_COMMIT_TRAILER").unwrap_or_default();
+    let trailers: Vec<&str> = [trailer.trim(), env_trailer.trim()].into_iter().filter(|t| !t.is_empty()).collect();
+    if !trailers.is_empty() {
+        body.push_str(&format!("\n{}\n", trailers.join("\n")));
     }
     wt.run_input(&["commit", "-q", "-F", "-"], &[], &body)?;
     Ok(())
