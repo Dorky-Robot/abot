@@ -109,7 +109,9 @@ Never force-pushes; never rewrites main. Run `abot <verb> --help` for details.
 
 Felix's rules are an append-only log of entries in the log's `graph/entries/`:
 his words verbatim (`said`) or what is seen on the boxes, with its proof
-(`seen`), each written once. Code folds a subject's entries into one root
+(`seen`), each written once (a past change already on main can be excused one by
+one in `graph/amended`, only if it changed the entry's `rule:` line and nothing
+else; the normal way to change a rule is a new entry). Code folds a subject's entries into one root
 with one current rule; a model works out facts (rules from other rules) and
 clashes (two that can't both hold, with the question for Felix) from their
 parents only, and every answer is kept under a fingerprint of its inputs, so

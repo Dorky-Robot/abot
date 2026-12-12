@@ -242,19 +242,117 @@ pub fn entries_only_added(g: &Git, from: &str, to: &str) -> Vec<String> {
         .collect()
 }
 
+/// Where a past change to a landed entry is excused by name. It settles a
+/// mistake already on main, one line per change: `<entry path> <full commit
+/// sha> <why>`. The normal way to change a rule is a new entry that replaces
+/// the old one; this file never excuses that.
+pub const AMENDED: &str = "graph/amended";
+
+struct Amend {
+    line: usize,
+    path: String,
+    sha: String,
+}
+
+/// The records in `graph/amended` at `rev`, and what is wrong with any line.
+fn amended_at(g: &Git, rev: &str) -> (Vec<Amend>, Vec<String>) {
+    let text = g.try_raw(&["show", &format!("{rev}:{AMENDED}")]).unwrap_or_default();
+    let mut out: Vec<Amend> = vec![];
+    let mut bad = vec![];
+    for (i, l) in text.lines().enumerate() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let mut w = l.splitn(3, char::is_whitespace);
+        let (path, sha, why) = (w.next().unwrap_or(""), w.next().unwrap_or(""), w.next().unwrap_or("").trim());
+        let full_sha = sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit());
+        if !path.starts_with("graph/entries/") || !path.ends_with(".md") || !full_sha || why.is_empty() {
+            bad.push(format!(
+                "{AMENDED}:{}: a line is `<entry path> <full commit sha> <why>`, one change each",
+                i + 1
+            ));
+            continue;
+        }
+        if out.iter().any(|a| a.path == path && a.sha == sha) {
+            bad.push(format!("{AMENDED}:{}: {path} {} is recorded twice", i + 1, &sha[..8]));
+            continue;
+        }
+        out.push(Amend { line: i + 1, path: path.to_string(), sha: sha.to_string() });
+    }
+    (out, bad)
+}
+
+/// Whether commit `sha` changed `path` in its `rule:` line and nothing
+/// else: the words, said or seen, by, about, the date, the proof and the
+/// file itself stay as they landed. Err says what else it touched.
+fn only_rule_changed(g: &Git, sha: &str, path: &str) -> std::result::Result<(), String> {
+    let status = g
+        .try_run(&["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", sha, "--", path])
+        .unwrap_or_default();
+    if status.trim() != format!("M\t{path}") {
+        return Err("it did not only modify the file (it added, removed or renamed it)".into());
+    }
+    let (Some(before), Some(after)) = (
+        g.try_raw(&["show", &format!("{sha}^:{path}")]),
+        g.try_raw(&["show", &format!("{sha}:{path}")]),
+    ) else {
+        return Err("its file could not be read on both sides of it".into());
+    };
+    let (b, a): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    if b.len() != a.len() {
+        return Err("it added or removed lines".into());
+    }
+    let changed: Vec<(&str, &str)> = b.iter().zip(&a).filter(|(x, y)| x != y).map(|(x, y)| (*x, *y)).collect();
+    match changed.as_slice() {
+        [(x, y)] if x.starts_with("rule:") && y.starts_with("rule:") => Ok(()),
+        [] => Err("it changed no line".into()),
+        _ => Err("it changed more than its rule: line".into()),
+    }
+}
+
 /// The same over all of history up to `rev`: any commit that changed or
-/// removed an entry.
+/// removed an entry, less a change `graph/amended` names that touched
+/// only the entry's `rule:` line. A record that names no such change is
+/// itself a problem, so the file can only ever excuse what it says.
 pub fn entries_never_changed(g: &Git, rev: &str) -> Vec<String> {
     let out = g
-        .try_run(&["log", "--format=commit %h", "--name-status", "--no-renames", "--diff-filter=MDRT", rev, "--", "graph/entries"])
+        .try_run(&["log", "--format=commit %H", "--name-status", "--no-renames", "--diff-filter=MDRT", rev, "--", "graph/entries"])
         .unwrap_or_default();
+    let (amended, mut v) = amended_at(g, rev);
+    let mut used = vec![false; amended.len()];
     let mut sha = String::new();
-    let mut v = vec![];
     for l in out.lines() {
         if let Some(s) = l.strip_prefix("commit ") {
             sha = s.to_string();
-        } else if !l.trim().is_empty() {
-            v.push(format!("{}: changed after it landed, in {sha}; entries are written once", l.split_whitespace().last().unwrap_or(l)));
+            continue;
+        }
+        if l.trim().is_empty() {
+            continue;
+        }
+        let path = l.split_whitespace().last().unwrap_or(l);
+        let short = &sha[..sha.len().min(8)];
+        if let Some(i) = amended.iter().position(|a| a.path == path && a.sha == sha) {
+            used[i] = true;
+            match only_rule_changed(g, &sha, path) {
+                Ok(()) => continue,
+                Err(why) => v.push(format!(
+                    "{path}: changed after it landed, in {short}, and {AMENDED}:{} can't excuse it: {why}; Felix's words, said or seen, by, about, the date and the proof are never amended",
+                    amended[i].line
+                )),
+            }
+            continue;
+        }
+        v.push(format!("{path}: changed after it landed, in {short}; entries are written once"));
+    }
+    for (a, u) in amended.iter().zip(&used) {
+        if !u {
+            v.push(format!(
+                "{AMENDED}:{}: {} {} names no change to that entry; remove the line",
+                a.line,
+                a.path,
+                &a.sha[..8]
+            ));
         }
     }
     v
@@ -263,6 +361,121 @@ pub fn entries_never_changed(g: &Git, rev: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A throwaway log with one landed entry, made-up words throughout.
+    fn log_with_entry() -> (tempfile::TempDir, Git) {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = Git::new(tmp.path());
+        g.run(&["init", "-q", "-b", "main"]).unwrap();
+        g.run(&["config", "user.email", "t@example.invalid"]).unwrap();
+        g.run(&["config", "user.name", "t"]).unwrap();
+        g.run(&["config", "commit.gpgsign", "false"]).unwrap();
+        write(tmp.path(), ENTRY, "said: 2026-01-02\nby: Someone\nabout: demo.thing\nrule: Paint the shed blue.\n\npaint the shed blue\n");
+        commit(&g, "an entry lands");
+        (tmp, g)
+    }
+
+    const ENTRY: &str = "graph/entries/demo/2026-01/20260102-aaaaaa.md";
+
+    fn write(root: &std::path::Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn commit(g: &Git, msg: &str) -> String {
+        g.run(&["add", "-A"]).unwrap();
+        g.run(&["commit", "-q", "-m", msg]).unwrap();
+        g.run(&["rev-parse", "HEAD"]).unwrap()
+    }
+
+    fn reword(tmp: &tempfile::TempDir, g: &Git, from: &str, to: &str) -> String {
+        let p = tmp.path().join(ENTRY);
+        let t = std::fs::read_to_string(&p).unwrap().replace(from, to);
+        std::fs::write(&p, t).unwrap();
+        commit(g, "reword")
+    }
+
+    #[test]
+    fn a_changed_entry_is_red_with_no_record() {
+        let (tmp, g) = log_with_entry();
+        reword(&tmp, &g, "rule: Paint the shed blue.", "rule: Paint the shed blue, both coats.");
+        let v = entries_never_changed(&g, "HEAD");
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("changed after it landed"), "{v:?}");
+    }
+
+    #[test]
+    fn a_record_excuses_exactly_one_rule_line_change() {
+        let (tmp, g) = log_with_entry();
+        let sha = reword(&tmp, &g, "rule: Paint the shed blue.", "rule: Paint the shed blue, both coats.");
+        write(tmp.path(), AMENDED, &format!("# past mistakes\n{ENTRY} {sha} the rule said less than the words\n"));
+        commit(&g, "record it");
+        assert!(entries_never_changed(&g, "HEAD").is_empty(), "{:?}", entries_never_changed(&g, "HEAD"));
+        // A second change to the same entry, after it, stays red.
+        reword(&tmp, &g, "both coats", "three coats");
+        let v = entries_never_changed(&g, "HEAD");
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("entries are written once"), "{v:?}");
+    }
+
+    #[test]
+    fn a_record_never_excuses_the_words_or_the_header() {
+        for (from, to) in [
+            ("\npaint the shed blue\n", "\npaint the shed green\n"),
+            ("said: 2026-01-02", "said: 2026-01-03"),
+            ("by: Someone", "by: Someone else"),
+            ("about: demo.thing", "about: demo.other"),
+        ] {
+            let (tmp, g) = log_with_entry();
+            let sha = reword(&tmp, &g, from, to);
+            write(tmp.path(), AMENDED, &format!("{ENTRY} {sha} trying to excuse it\n"));
+            commit(&g, "record it");
+            let v = entries_never_changed(&g, "HEAD");
+            assert_eq!(v.len(), 1, "{from}: {v:?}");
+            assert!(v[0].contains("can't excuse it"), "{from}: {v:?}");
+        }
+        // Nor the rule line changed together with anything else.
+        let (tmp, g) = log_with_entry();
+        let p = tmp.path().join(ENTRY);
+        let t = std::fs::read_to_string(&p).unwrap().replace("Paint the shed blue.", "Paint it.").replace("by: Someone", "by: Another");
+        std::fs::write(&p, t).unwrap();
+        let sha = commit(&g, "two lines");
+        write(tmp.path(), AMENDED, &format!("{ENTRY} {sha} two lines at once\n"));
+        commit(&g, "record it");
+        assert!(entries_never_changed(&g, "HEAD")[0].contains("more than its rule: line"));
+    }
+
+    #[test]
+    fn a_record_never_excuses_a_removed_or_renamed_entry() {
+        let (tmp, g) = log_with_entry();
+        g.run(&["rm", "-q", ENTRY]).unwrap();
+        let sha = commit(&g, "remove");
+        write(tmp.path(), AMENDED, &format!("{ENTRY} {sha} it was wrong\n"));
+        commit(&g, "record it");
+        let v = entries_never_changed(&g, "HEAD");
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("can't excuse it"), "{v:?}");
+    }
+
+    #[test]
+    fn a_record_that_matches_no_change_is_red() {
+        let (tmp, g) = log_with_entry();
+        let first = g.run(&["rev-parse", "HEAD"]).unwrap();
+        write(tmp.path(), AMENDED, &format!("{ENTRY} {first} the commit that added it, not a change\n"));
+        commit(&g, "record it");
+        let v = entries_never_changed(&g, "HEAD");
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("names no change to that entry"), "{v:?}");
+        // And a short sha, a missing why or a path outside entries is refused as a line.
+        for bad in [format!("{ENTRY} {}", &first[..8]), format!("{ENTRY} {first}"), format!("notes/x.md {first} why")] {
+            let (tmp, g) = log_with_entry();
+            write(tmp.path(), AMENDED, &format!("{bad}\n"));
+            commit(&g, "a bad line");
+            let v = entries_never_changed(&g, "HEAD");
+            assert!(v.iter().any(|x| x.contains("one change each")), "{bad}: {v:?}");
+        }
+    }
 
     #[test]
     fn waits_lines_replace_old_ones() {
