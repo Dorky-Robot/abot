@@ -77,3 +77,15 @@ fn find_job(session: &str) -> Option<serde_json::Value> {
     }
     None
 }
+
+/// The job's `state.json`, where Claude Code keeps its turn (`tempo`):
+/// $CLAUDE_JOB_DIR's when that is this job, else `~/.claude/jobs/<short>/`.
+pub fn state_path(short: &str) -> Option<PathBuf> {
+    if let Some(j) = var("CLAUDE_JOB_DIR") {
+        let dir = Path::new(j.trim_end_matches('/'));
+        if short_of(dir).as_deref() == Some(short) {
+            return Some(dir.join("state.json"));
+        }
+    }
+    Some(jobs_dir()?.join(short).join("state.json"))
+}

@@ -40,9 +40,15 @@ Land, dead-end and park end by closing the Claude session they ran in, once
 they have succeeded (never on a timer; Felix, 10-28). In a `claude --bg` job
 ($CLAUDE_JOB_DIR, or the job in `~/.claude/jobs/*/state.json` whose
 `sessionId` is $CLAUDE_CODE_SESSION_ID, for jobs started without Remote
-Control's env) a detached `claude stop <short>` runs 30 s later
-(`ABOT_CLOSE_DELAY`), so the session's last message still gets out; stopping
-a live Remote Control session archives its sidebar entry, and `claude attach
+Control's env) abot starts itself again, detached (`abot close-after-turn`),
+and that process waits for the turn it landed in to end: it reads the job's
+`state.json` every 2 s (`ABOT_CLOSE_POLL`), waits while `tempo` is "active"
+or the session waits for an answer ("blocked"), and once the turn is over
+("idle") gives the last message 10 s (`ABOT_CLOSE_DELAY`) and runs `claude
+stop <short>`; if the job is stopped by anything else first, it does nothing,
+and it notes what it did in the job's `abot-close.log`. (Before 2.10 the stop
+fired a fixed 30 s after land, and cut off a session that kept working.)
+Stopping a live Remote Control session archives its sidebar entry, and `claude attach
 <short>` brings it back. A session with no job (desktop app, claude.ai) gets
 `ARCHIVE-SELF: <session id>` on stderr: no CLI archives those, so it calls
 its own archive_session tool if it has one, or asks Felix. When abot can't

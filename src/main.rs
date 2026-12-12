@@ -205,6 +205,13 @@ outcome (in-flight, landed, dead-end, parked), branch, sha, date. The session sw
         #[arg(long)]
         json: bool,
     },
+    /// (internal) Started detached by land, dead-end and park: wait for this
+    /// job's turn to end, then `claude stop` it
+    #[command(hide = true)]
+    CloseAfterTurn {
+        short: String,
+        state: Option<PathBuf>,
+    },
     /// Add one entry to the rules graph: Felix's words (--said) or what is seen (--seen)
     #[command(long_about = ENTRY_ABOUT)]
     Entry {
@@ -509,6 +516,10 @@ fn main() -> ExitCode {
         Cmd::Tree { project, limit, json } => cmd::map::tree(&ctx, &project, limit, json).map(|_| true),
         Cmd::Mirror => cmd::decisions::mirror(&ctx).map(|_| true),
         Cmd::Sessions { json } => cmd::sessions::run(&ctx, json).map(|_| true),
+        Cmd::CloseAfterTurn { short, state } => {
+            cmd::close::close_after_turn(&short, state);
+            Ok(true)
+        }
         Cmd::Entry { verb: EntryCmd::Add { said, seen, proof, about, rule, by, date, in_force, project, replaces, contradicts, corrects, settles, changes, why, where_, id, accept, no_build, no_commit, no_model, json, message } } => {
             let a = cmd::rules::EntryArgs { said, seen, proof, about, rule, by, date, in_force, project, replaces, contradicts, corrects, settles, changes, why, where_, id, accept, no_build, no_commit, no_model, json, message };
             match cmd::rules::entry_add(&ctx, a) {

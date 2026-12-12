@@ -931,8 +931,56 @@ fn land_closes_the_background_session_it_ran_in() {
     let out = ok(&o);
     assert_eq!(out.lines().last().unwrap(), format!("cd {}", w.log.display()), "the last line stays runnable");
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("closing this session in 0s: claude stop abcd1234"), "{err}");
+    assert!(err.contains("closing this session once this turn ends: claude stop abcd1234"), "{err}");
     assert_eq!(stopped(&w), "stop\nabcd1234\n");
+}
+
+/// Land runs inside a tool call, so the session is always mid-turn when it
+/// returns. The close waits for the job's state.json to say the turn is over
+/// (or for an answer to come, when it waits on one), and never stops it before.
+#[test]
+fn land_mid_turn_closes_only_when_the_turn_ends() {
+    let w = World::new();
+    fake_stopper(&w);
+    let job = w.root.join(".claude/jobs/feed1234");
+    std::fs::create_dir_all(&job).unwrap();
+    let set = |state: &str, tempo: &str| std::fs::write(job.join("state.json"), format!(r#"{{"state":"{state}","tempo":"{tempo}","daemonShort":"feed1234"}}"#)).unwrap();
+    set("working", "active");
+    let jd = job.to_str().unwrap().to_string();
+    let o = land_one(&w, "midturn", &[("CLAUDE_JOB_DIR", &jd), ("CLAUDECODE", "1"), ("ABOT_CLOSE_DELAY", "0"), ("ABOT_CLOSE_POLL", "0.05")], &[]);
+    ok(&o);
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(600));
+    pause();
+    assert!(!w.root.join("args.log").exists(), "stopped while the turn was still running");
+    set("blocked", "blocked");
+    pause();
+    assert!(!w.root.join("args.log").exists(), "stopped while it waited on an answer");
+    set("done", "idle");
+    assert_eq!(stopped(&w), "stop\nfeed1234\n");
+    let log = std::fs::read_to_string(job.join("abot-close.log")).unwrap();
+    assert!(log.contains("turn over; claude stop feed1234: ok"), "{log}");
+}
+
+/// Stopped by something else first (Felix, or Claude Code's idle stop):
+/// nothing left for the close to do.
+#[test]
+fn a_job_stopped_before_its_turn_ends_is_left_alone() {
+    let w = World::new();
+    fake_stopper(&w);
+    let job = w.root.join(".claude/jobs/feed5678");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::write(job.join("state.json"), r#"{"state":"working","tempo":"active"}"#).unwrap();
+    let jd = job.to_str().unwrap().to_string();
+    ok(&land_one(&w, "gone", &[("CLAUDE_JOB_DIR", &jd), ("CLAUDECODE", "1"), ("ABOT_CLOSE_DELAY", "0"), ("ABOT_CLOSE_POLL", "0.05")], &[]));
+    std::fs::write(job.join("state.json"), r#"{"state":"stopped","tempo":"idle"}"#).unwrap();
+    for _ in 0..50 {
+        if std::fs::read_to_string(job.join("abot-close.log")).unwrap_or_default().contains("nothing to do") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(std::fs::read_to_string(job.join("abot-close.log")).unwrap().contains("stopped by something else first"));
+    assert!(!w.root.join("args.log").exists(), "nothing was stopped");
 }
 
 #[test]
