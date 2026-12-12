@@ -320,6 +320,61 @@ fn start_then_park() {
     assert!(t.contains("[parked] Park demo/later"), "{t}");
 }
 
+/// A question the branch wrote for Felix reaches main when it parks, in the
+/// Parked line's commit; landing the branch later leaves it there once, even
+/// when main gained other questions in between.
+#[test]
+fn park_puts_the_branchs_waits_on_main_and_land_keeps_them_once() {
+    let w = World::new();
+    ok(&w.abot(&["start", "demo/asks", "needs an answer"]));
+    let wt = w.wt("asks");
+    let st = std::fs::read_to_string(wt.join("state/projects/demo.md")).unwrap();
+    w.commit(&wt, "state/projects/demo.md", &st.replace("- pick a name\n", "- pick a name\n- which color for the demo\n"), "Ask which color");
+    // Someone else asks something on main meanwhile.
+    let other = w.root.join("other");
+    git(&w.root, &w.root, &["clone", "-q", w.log_origin.to_str().unwrap(), other.to_str().unwrap()]);
+    let st = std::fs::read_to_string(other.join("state/projects/demo.md")).unwrap();
+    w.commit(&other, "state/projects/demo.md", &st.replace("- pick a name\n", "- pick a name\n- a later question\n"), "Another ask");
+    w.git(&other, &["push", "-q", "origin", "main"]);
+
+    let out = ok(&w.abot_in(&wt, &["park", "waits on the color"]));
+    assert!(out.contains("added under Waits on Felix in state/projects/demo.md: - which color for the demo"), "{out}");
+    let main = w.git(&w.log_origin, &["show", "main:state/projects/demo.md"]);
+    assert_eq!(main.matches("- which color for the demo").count(), 1, "{main}");
+    assert!(main.contains("- a later question") && main.contains("demo/asks: waits on the color"), "{main}");
+    let last = w.git(&w.log_origin, &["show", "--stat", "--format=%s", "main"]);
+    assert!(last.starts_with("Park demo/asks") && last.contains("1 file changed"), "one commit for both: {last}");
+
+    // Picked up again and landed: the question is on main once.
+    w.git(&w.log, &["worktree", "add", "-q", wt.to_str().unwrap(), "demo/asks"]);
+    w.git(&w.code, &["worktree", "add", "-q", w.code_wt("asks").to_str().unwrap(), "demo/asks"]);
+    let st = std::fs::read_to_string(wt.join("state/projects/demo.md")).unwrap();
+    w.commit(&wt, "state/projects/demo.md", &st.replace("- dr1, v1\n", "- dr1, v2\n"), "Ship v2");
+    let out = ok(&w.abot_in(&wt, &["land"]));
+    assert!(out.contains("Waits on Felix line once"), "{out}");
+    let main = w.git(&w.log_origin, &["show", "main:state/projects/demo.md"]);
+    let waits = main.split("## Waits on Felix").nth(1).unwrap().split("## Traps").next().unwrap();
+    assert_eq!(waits.matches("- which color for the demo").count(), 1, "{main}");
+    assert_eq!(waits.matches("- a later question").count(), 1, "{main}");
+    assert!(waits.contains("- pick a name") && main.contains("- dr1, v2"), "{main}");
+}
+
+/// A dead end after a park merges nothing of the branch, so the question
+/// park put on main is there once.
+#[test]
+fn park_then_dead_end_leaves_the_question_once() {
+    let w = World::new();
+    ok(&w.abot(&["start", "demo/maybe", "try it"]));
+    let wt = w.wt("maybe");
+    let st = std::fs::read_to_string(wt.join("state/projects/demo.md")).unwrap();
+    w.commit(&wt, "state/projects/demo.md", &st.replace("- pick a name\n", "- pick a name\n- is it worth it\n"), "Ask");
+    ok(&w.abot_in(&wt, &["park", "waits on worth"]));
+    w.git(&w.log, &["worktree", "add", "-q", wt.to_str().unwrap(), "demo/maybe"]);
+    ok(&w.abot_in(&wt, &["dead-end", "--tried", "a", "--failed", "b", "--instead", "c"]));
+    let main = w.git(&w.log_origin, &["show", "main:state/projects/demo.md"]);
+    assert_eq!(main.matches("- is it worth it").count(), 1, "{main}");
+}
+
 #[test]
 fn map_reads_state_files() {
     let w = World::new();

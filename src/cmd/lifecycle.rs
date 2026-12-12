@@ -595,7 +595,36 @@ fn rebase_log(h: &Here, bs: &str, notes: &mut Vec<String>) -> Result<()> {
         let mut err = e;
         loop {
             let conflicts = h.wt.try_run(&["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-            let files: Vec<&str> = conflicts.lines().filter(|l| !l.trim().is_empty()).collect();
+            let mut files: Vec<&str> = conflicts.lines().filter(|l| !l.trim().is_empty()).collect();
+            // A Waits on Felix line that park already put on main meets the
+            // branch's own copy here: keep main's lines and add the branch's
+            // that main lacks, each once.
+            let mut settled = vec![];
+            files.retain(|f| {
+                if !is_state_file(f, &h.branch.project) {
+                    return true;
+                }
+                let p = h.path.join(f);
+                match std::fs::read_to_string(&p).ok().and_then(|t| statefile::resolve_section_conflicts(&t, WAITS)) {
+                    Some(t) if std::fs::write(&p, &t).is_ok() && h.wt.run(&["add", "--", f]).is_ok() => {
+                        settled.push(f.to_string());
+                        false
+                    }
+                    _ => true,
+                }
+            });
+            if !settled.is_empty() {
+                notes.push(format!("kept each {WAITS} line once in {} after the rebase", settled.join(", ")));
+            }
+            if files.is_empty() && !settled.is_empty() {
+                match h.wt.run_env(&["rebase", "--continue"], &[("GIT_EDITOR", "true")]) {
+                    Ok(_) => break,
+                    Err(e) => {
+                        err = e;
+                        continue;
+                    }
+                }
+            }
             if !graph || files.is_empty() || !files.iter().all(|f| is_compiled(&h.path, f)) {
                 let _ = h.wt.run(&["rebase", "--abort"]);
                 bail!(
@@ -619,6 +648,7 @@ fn rebase_log(h: &Here, bs: &str, notes: &mut Vec<String>) -> Result<()> {
             }
         }
     }
+    dedupe_waits(h, bs, notes)?;
     if !graph {
         return Ok(());
     }
@@ -641,6 +671,23 @@ fn rebase_log(h: &Here, bs: &str, notes: &mut Vec<String>) -> Result<()> {
     if !problems.is_empty() {
         let list: Vec<String> = problems.iter().map(|x| format!("  {x}")).collect();
         bail!("{bs} rebased on main, but the rules graph doesn't check there:\n{}", list.join("\n"));
+    }
+    Ok(())
+}
+
+fn is_state_file(f: &str, project: &str) -> bool {
+    f == format!("state/projects/{project}.md") || f == format!("state/{project}.md")
+}
+
+/// A rebase that merged cleanly can still leave a parked Waits on Felix line
+/// twice, when main and the branch put it in different places.
+fn dedupe_waits(h: &Here, bs: &str, notes: &mut Vec<String>) -> Result<()> {
+    for f in [format!("state/projects/{}.md", h.branch.project), format!("state/{}.md", h.branch.project)] {
+        let p = h.path.join(&f);
+        let Some(t) = std::fs::read_to_string(&p).ok().and_then(|t| statefile::dedupe_section(&t, WAITS)) else { continue };
+        std::fs::write(&p, t)?;
+        h.wt.run(&["commit", "-q", "-m", &format!("Keep each {WAITS} line once in {f}, because parking {bs} had already put its own on main"), "--", &f])?;
+        notes.push(format!("kept each {WAITS} line once in {f}"));
     }
     Ok(())
 }
@@ -795,6 +842,20 @@ pub fn dead_end(ctx: &Ctx, tried: &str, failed: &str, instead: &str, repo: Optio
     Ok(())
 }
 
+const WAITS: &str = "Waits on Felix";
+
+/// The Waits on Felix lines `bs` added since it left main that main doesn't
+/// have yet.
+fn waits_added_on_branch(ctx: &Ctx, log: &Git, f: &str, bs: &str) -> Vec<String> {
+    let Some(base) = log.try_run(&["merge-base", "main", bs]) else { return vec![] };
+    let project_file = |rev: &str| ctx.read_at(rev, f).unwrap_or_default();
+    let on_main: Vec<String> = statefile::section(&project_file("main"), WAITS).unwrap_or_default().iter().map(|l| l.trim().to_string()).collect();
+    statefile::added_lines(&project_file(base.trim()), &project_file(bs), WAITS)
+        .into_iter()
+        .filter(|l| !on_main.contains(&l.trim().to_string()))
+        .collect()
+}
+
 // ---------------------------------------------------------------- park
 
 pub fn park(ctx: &Ctx, why: &str, repo: Option<&Path>) -> Result<()> {
@@ -824,9 +885,31 @@ pub fn park(ctx: &Ctx, why: &str, repo: Option<&Path>) -> Result<()> {
     match &state {
         Some(f) => {
             let line = format!("- {} {bs}: {}", today(), flatten(why));
-            let m = format!("Park {bs}: {}\n\nThe branch is on origin; it waits until someone lands it or calls it a dead end.", clip(&flatten(why), 100));
-            add_to_state_on_main(ctx, &log, f, "Parked", &line, &m)?;
+            // A question the branch wrote for Felix is no use on a parked
+            // branch: nothing reads it there. It goes to main with the
+            // Parked line, and land later keeps it there once.
+            let waits = waits_added_on_branch(ctx, &log, f, &bs);
+            let mut m = format!("Park {bs}: {}\n\nThe branch is on origin; it waits until someone lands it or calls it a dead end.", clip(&flatten(why), 100));
+            if !waits.is_empty() {
+                m.push_str(&format!(
+                    " Its {} under Waits on Felix come{} to main with it, so Felix sees {}.",
+                    if waits.len() == 1 { "line" } else { "lines" },
+                    if waits.len() == 1 { "s" } else { "" },
+                    if waits.len() == 1 { "it" } else { "them" }
+                ));
+            }
+            let path = ctx.log.join(f);
+            let mut text = std::fs::read_to_string(&path)?;
+            for w in waits.iter().rev() {
+                text = statefile::add_line(&text, WAITS, w);
+            }
+            std::fs::write(&path, statefile::add_line(&text, "Parked", &line))?;
+            log.run(&["add", "--", f])?;
+            log.run(&["commit", "-q", "-m", &m, "--", f])?;
             notes.push(format!("added under Parked in {f}: {line}"));
+            for w in &waits {
+                notes.push(format!("added under {WAITS} in {f}: {w}"));
+            }
             if log.has_origin() {
                 log.run(&["push", "-q", "origin", "main"]).map_err(|e| {
                     anyhow!("the Parked line is on the log's local main but the push failed: {e:#}. Run git -C {} push origin main", ctx.log.display())

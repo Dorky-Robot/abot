@@ -174,6 +174,118 @@ pub fn add_line(text: &str, name: &str, line: &str) -> String {
     s
 }
 
+/// The lines a branch added under `## <name>`: in `tip`'s section, not in
+/// `base`'s (compared trimmed), placeholders left out, in `tip`'s order.
+pub fn added_lines(base: &str, tip: &str, name: &str) -> Vec<String> {
+    let had: Vec<String> = section(base, name).unwrap_or_default().iter().map(|l| l.trim().to_string()).collect();
+    section(tip, name)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| !is_placeholder(l) && !had.contains(&l.trim().to_string()))
+        .collect()
+}
+
+/// Drop a line under `## <name>` that repeats one above it (compared
+/// trimmed). None when nothing repeats.
+pub fn dedupe_section(text: &str, name: &str) -> Option<String> {
+    let mut inside = false;
+    let mut seen: Vec<String> = vec![];
+    let mut dropped = false;
+    let mut out: Vec<&str> = vec![];
+    for line in text.lines() {
+        if let Some(h) = line.strip_prefix("## ") {
+            inside = h.trim().eq_ignore_ascii_case(name);
+        } else if line.starts_with("# ") {
+            inside = false;
+        } else if inside && !line.trim().is_empty() {
+            let k = line.trim().to_string();
+            if seen.contains(&k) {
+                dropped = true;
+                continue;
+            }
+            seen.push(k);
+        }
+        out.push(line);
+    }
+    dropped.then(|| {
+        let mut s = out.join("\n");
+        if text.ends_with('\n') {
+            s.push('\n');
+        }
+        s
+    })
+}
+
+/// Settle git's conflict markers when every conflict lies under `## <name>`
+/// and both sides only list lines there: main's lines (ours, in a rebase),
+/// then the branch's that main lacks. None if any conflict is elsewhere, or
+/// the markers don't parse; that one is for a person.
+pub fn resolve_section_conflicts(text: &str, name: &str) -> Option<String> {
+    #[derive(PartialEq)]
+    enum At {
+        Out,
+        Ours,
+        Base,
+        Theirs,
+    }
+    let mut at = At::Out;
+    let mut heading = String::new();
+    let (mut ours, mut theirs): (Vec<&str>, Vec<&str>) = (vec![], vec![]);
+    let mut out: Vec<String> = vec![];
+    let mut any = false;
+    for line in text.lines() {
+        if line.starts_with("<<<<<<<") {
+            if at != At::Out || !heading.eq_ignore_ascii_case(name) {
+                return None;
+            }
+            at = At::Ours;
+            any = true;
+            continue;
+        }
+        if line.starts_with("|||||||") && at == At::Ours {
+            at = At::Base;
+            continue;
+        }
+        if line.starts_with("=======") && (at == At::Ours || at == At::Base) {
+            at = At::Theirs;
+            continue;
+        }
+        if line.starts_with(">>>>>>>") && at == At::Theirs {
+            let have: Vec<String> = ours.iter().map(|l| l.trim().to_string()).collect();
+            out.extend(ours.drain(..).map(str::to_string));
+            for l in theirs.drain(..) {
+                if l.trim().is_empty() || !have.contains(&l.trim().to_string()) {
+                    out.push(l.to_string());
+                }
+            }
+            at = At::Out;
+            continue;
+        }
+        match at {
+            At::Out => {
+                if let Some(h) = line.strip_prefix("## ") {
+                    heading = h.trim().to_string();
+                } else if line.starts_with("# ") {
+                    heading.clear();
+                }
+                out.push(line.to_string());
+            }
+            _ if line.starts_with('#') => return None, // a heading inside a conflict
+            At::Ours => ours.push(line),
+            At::Base => {}
+            At::Theirs => theirs.push(line),
+        }
+    }
+    if at != At::Out || !any {
+        return None;
+    }
+    let mut s = out.join("\n");
+    if text.ends_with('\n') {
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// The built-in template, used by `start --new` when the log has no
 /// `how/project-template.md`.
 pub fn template(project: &str) -> String {
@@ -349,5 +461,30 @@ mod tests {
         assert!(is_placeholder("(none)"));
         assert!(is_placeholder("- nothing"));
         assert!(!is_placeholder("- something"));
+    }
+    #[test]
+    fn added_lines_are_what_the_branch_wrote() {
+        let base = "## Waits on Felix\n- old\n\n## Traps\n";
+        let tip = "## Waits on Felix\n- old\n- a new question\n- (none)\n\n## Traps\n- t\n";
+        assert_eq!(added_lines(base, tip, "Waits on Felix"), vec!["- a new question"]);
+        assert!(added_lines(tip, tip, "Waits on Felix").is_empty());
+    }
+
+    #[test]
+    fn dedupe_keeps_the_first() {
+        let t = "# p\n\n## Waits on Felix\n- a\n- b\n- a\n\n## Traps\n- a\n";
+        assert_eq!(dedupe_section(t, "Waits on Felix").unwrap(), "# p\n\n## Waits on Felix\n- a\n- b\n\n## Traps\n- a\n");
+        assert!(dedupe_section("## Waits on Felix\n- a\n", "Waits on Felix").is_none());
+    }
+
+    #[test]
+    fn a_conflict_in_waits_is_settled_once() {
+        let t = "## Waits on Felix\n- old\n<<<<<<< HEAD\n- X\n- L\n=======\n- L\n- M\n>>>>>>> abc (br)\n\n## Traps\n";
+        assert_eq!(resolve_section_conflicts(t, "Waits on Felix").unwrap(), "## Waits on Felix\n- old\n- X\n- L\n- M\n\n## Traps\n");
+        let diff3 = "## Waits on Felix\n<<<<<<< HEAD\n- L\n||||||| base\n=======\n- L\n>>>>>>> abc\n";
+        assert_eq!(resolve_section_conflicts(diff3, "Waits on Felix").unwrap(), "## Waits on Felix\n- L\n");
+        let elsewhere = "## Next\n<<<<<<< HEAD\n1. a\n=======\n1. b\n>>>>>>> abc\n";
+        assert!(resolve_section_conflicts(elsewhere, "Waits on Felix").is_none());
+        assert!(resolve_section_conflicts("## Waits on Felix\n- a\n", "Waits on Felix").is_none(), "no conflict, nothing to settle");
     }
 }
